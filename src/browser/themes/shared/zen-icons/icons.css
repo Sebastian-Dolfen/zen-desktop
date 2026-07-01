@@ -471,6 +471,10 @@
   }
 }
 
+.zen-glance-sidebar-replace {
+  list-style-image: url("arrow-corner-down-right.svg");
+}
+
 #sidebar-box[sidebarcommand="viewTabsSidebar"] > #sidebar-header > #sidebar-switcher-target > #sidebar-icon,
 #sidebar-switcher-tabs {
   list-style-image: url("send-to-device.svg") !important;

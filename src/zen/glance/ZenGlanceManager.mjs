@@ -25,6 +25,7 @@ class nsZenGlanceManager extends nsZenDOMOperatedFeature {
   // Animation flags
   animatingOpen = false;
   animatingFullOpen = false;
+  #replacingParent = false;
   closingGlance = false;
   #duringOpening = false;
   #ignoreClose = false;
@@ -105,6 +106,7 @@ class nsZenGlanceManager extends nsZenDOMOperatedFeature {
     const commandHandlers = {
       cmd_zenGlanceClose: () => this.closeGlance({ onTabClose: true }),
       cmd_zenGlanceExpand: () => this.fullyOpenGlance(),
+      cmd_zenGlanceReplace: () => this.replaceParentWithGlance(),
       cmd_zenGlanceSplit: () => this.splitGlance(),
     };
 
@@ -805,6 +807,9 @@ class nsZenGlanceManager extends nsZenDOMOperatedFeature {
    * @param {Element} container - The container element
    */
   #clearContainerStyles(container) {
+    if (!container) {
+      return;
+    }
     const inset = container.style.inset;
     container.removeAttribute("style");
     container.style.inset = inset;
@@ -1279,7 +1284,7 @@ class nsZenGlanceManager extends nsZenDOMOperatedFeature {
     clearID = true,
   } = {}) {
     const parentHasBrowser = !!this.#currentParentTab.linkedBrowser;
-    const browserContainer = this.#currentParentTab.linkedBrowser.closest(
+    const browserContainer = this.#currentParentTab.linkedBrowser?.closest(
       ".browserSidebarContainer"
     );
 
@@ -1413,7 +1418,11 @@ class nsZenGlanceManager extends nsZenDOMOperatedFeature {
    * @param {Event} event - The tab close event
    */
   onTabClose(event) {
-    if (event.target === this.#currentParentTab) {
+    // While replaceParentWithGlance is removing the parent, that removal is
+    // deliberate - don't treat it as a request to close the in-flight glance.
+    // (Scoped to replace; a parent closed during a normal expand should still
+    // close the glance, as it did before.)
+    if (event.target === this.#currentParentTab && !this.#replacingParent) {
       this.closeGlance({ onTabClose: true });
     }
   }
@@ -1586,40 +1595,56 @@ class nsZenGlanceManager extends nsZenDOMOperatedFeature {
    *
    * @param {object} options - Options for full opening
    * @param {boolean} options.forSplit - Whether this is for split view
+   * @param {Function} [options.onPrepared] - Invoked once the glance tab has
+   *   been repositioned into its final slot, before the window open animation
+   *   runs. Used by the replace action to remove the parent instantly while the
+   *   window animation still plays.
    */
-  async fullyOpenGlance({ forSplit = false } = {}) {
+  async fullyOpenGlance({ forSplit = false, onPrepared = null } = {}) {
     if (!this.#currentGlanceID || !this.#currentTab) {
       return;
     }
 
     this.animatingFullOpen = true;
-    this.#currentTab.setAttribute("zen-dont-split-glance", true);
+    // finishOpeningGlance() clears animatingFullOpen on every normal path; the
+    // finally guarantees it is also cleared if onPrepared() or the animation
+    // throws, so a failure can't permanently wedge onTabClose/onLocationChange.
+    try {
+      this.#currentTab.setAttribute("zen-dont-split-glance", true);
 
-    this.#handleZenFolderPinning();
-    gBrowser.moveTabAfter(this.#currentTab, this.#currentParentTab);
+      this.#handleZenFolderPinning();
+      gBrowser.moveTabAfter(this.#currentTab, this.#currentParentTab);
 
-    this.#prepareTabForFullOpen();
+      this.#prepareTabForFullOpen();
 
-    const sidebarButtons = this.browserWrapper.querySelector(
-      ".zen-glance-sidebar-container"
-    );
-    if (sidebarButtons) {
-      sidebarButtons.remove();
-    }
+      const sidebarButtons = this.browserWrapper.querySelector(
+        ".zen-glance-sidebar-container"
+      );
+      if (sidebarButtons) {
+        sidebarButtons.remove();
+      }
 
-    if (forSplit) {
+      // The glance tab is now in its final slot; let callers act before the
+      // window open animation (e.g. remove the parent so the tab strip swaps
+      // instantly while the window still animates).
+      onPrepared?.();
+
+      if (forSplit) {
+        this.finishOpeningGlance();
+        return;
+      }
+
+      if (gReduceMotion) {
+        gZenViewSplitter.deactivateCurrentSplitView();
+        this.finishOpeningGlance();
+        return;
+      }
+
+      await this.#animateFullOpen();
       this.finishOpeningGlance();
-      return;
+    } finally {
+      this.animatingFullOpen = false;
     }
-
-    if (gReduceMotion) {
-      gZenViewSplitter.deactivateCurrentSplitView();
-      this.finishOpeningGlance();
-      return;
-    }
-
-    await this.#animateFullOpen();
-    this.finishOpeningGlance();
   }
 
   /**
@@ -1797,6 +1822,93 @@ class nsZenGlanceManager extends nsZenDOMOperatedFeature {
       isZenFolder
     ) {
       gBrowser.pinTab(this.#currentTab);
+    }
+  }
+
+  /**
+   * Replace the parent tab with the glance tab (promote the glance into the
+   * parent's position and close the parent tab).
+   */
+  async replaceParentWithGlance() {
+    if (!this.#currentGlanceID || !this.#currentTab) {
+      return;
+    }
+
+    const currentTab = this.#currentTab;
+    const currentParentTab = this.#currentParentTab;
+
+    // Honor the parent's beforeunload up front, before mutating any state. If
+    // the user cancels, abort the whole replace - otherwise we'd promote and
+    // pin/essentialize the glance and then leave it sitting next to a parent
+    // that never went away (a duplicate in the pinned/essentials strip).
+    const parentBrowser = currentParentTab.linkedBrowser;
+    if (parentBrowser && !parentBrowser.permitUnload().permitUnload) {
+      return;
+    }
+
+    // Inherit the parent's pinned/essential state BEFORE fullyOpenGlance runs
+    // its internal moveTabAfter, so the promoted tab lands in the parent's slot
+    // instead of being redirected by #moveTabNextTo's pinned/essential rules.
+    if (currentParentTab.hasAttribute("zen-essential")) {
+      gZenPinnedTabManager.addToEssentials(currentTab);
+    } else if (currentParentTab.pinned) {
+      this.#pinTabWithoutMoveAnimation(currentTab);
+    }
+
+    // Keep the window open animation, but make the tab strip swap instantly:
+    // remove the parent with animate:false (no tab collapse/slide) the moment
+    // the glance reaches its slot (onPrepared), before the window animation. The
+    // parent is gone before any frame paints, so there's no tab-strip animation
+    // and no lingering duplicate in the pinned/essentials strip - only the
+    // window itself animates open.
+    //
+    // #replacingParent makes onTabClose ignore this deliberate parent removal,
+    // and the close cleanup tolerates the detached parent (see
+    // #clearContainerStyles / quickCloseGlance).
+    this.#replacingParent = true;
+    try {
+      await this.fullyOpenGlance({
+        onPrepared: () => {
+          // Collapse the parent out of the tab strip in the same frame the
+          // glance takes its slot, so the two are never painted together (a
+          // brief duplicate), then remove it without a close animation.
+          // permitUnload was already handled above, so skip it here to avoid a
+          // second prompt and guarantee the removal goes through.
+          currentParentTab.collapsed = true;
+          gBrowser.removeTab(currentParentTab, {
+            animate: false,
+            skipPermitUnload: true,
+          });
+        },
+      });
+    } finally {
+      this.#replacingParent = false;
+    }
+  }
+
+  /**
+   * Pin a tab without the "fly in" tab-strip move animation, so only the window
+   * animates during a replace. handle_drop_transition (the pin animation)
+   * early-returns under reduced motion - the same way it already skips the
+   * animation for essential tabs - so we force the reduced-motion override
+   * across the synchronous pinTab call and restore it immediately, before the
+   * window open animation runs.
+   *
+   * The reduced-motion early-return is the only clean suppression hook here:
+   * _dontAnimateTabMove still applies the translate transform and only clears
+   * it on a later tick (a visible jump), and zenHandleTabMove is the move
+   * wrapper pinTab already calls internally, not an animation switch. The
+   * override is scoped to this one synchronous call via try/finally.
+   *
+   * @param {Tab} tab - The tab to pin
+   */
+  #pinTabWithoutMoveAnimation(tab) {
+    const previousOverride = window.gReduceMotionOverride;
+    window.gReduceMotionOverride = true;
+    try {
+      gBrowser.pinTab(tab);
+    } finally {
+      window.gReduceMotionOverride = previousOverride;
     }
   }
 
